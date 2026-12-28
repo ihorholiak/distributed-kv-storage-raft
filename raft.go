@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"math/rand"
+	"net"
 	"net/rpc"
 	"sync"
 	"time"
@@ -9,7 +11,10 @@ import (
 
 const noVote = -1
 
+const rpcTimeout = 100 * time.Millisecond
+
 type ServerState int
+type CommandKind int
 
 const (
 	Follower ServerState = iota
@@ -17,14 +22,60 @@ const (
 	Leader
 )
 
+const (
+	Put CommandKind = iota
+	Get
+)
+
 type EntryLog struct {
-	Term  int
+	Term    int
+	Command RaftCommand
+}
+
+type RaftCommand struct {
+	Kind  CommandKind
+	Key   string
+	Value string
 	Index int
 }
 
 type PeerClient struct {
 	Addr   string
-	Client rpc.Client
+	mu     sync.Mutex
+	client *rpc.Client
+}
+
+func (p *PeerClient) Call(method string, args, reply any) error {
+	p.mu.Lock()
+	if p.client == nil {
+		conn, err := net.DialTimeout("tcp", p.Addr, rpcTimeout)
+		if err != nil {
+			p.mu.Unlock()
+			return err
+		}
+		p.client = rpc.NewClient(conn)
+	}
+	client := p.client
+	p.mu.Unlock()
+
+	var err error
+	call := client.Go(method, args, reply, make(chan *rpc.Call, 1))
+	select {
+	case <-call.Done:
+		err = call.Error
+	case <-time.After(rpcTimeout):
+		err = fmt.Errorf("rpc %s to %s timed out", method, p.Addr)
+	}
+	if err != nil {
+		p.mu.Lock()
+		if p.client == client {
+			p.client.Close()
+			p.client = nil
+		}
+		p.mu.Unlock()
+	}
+
+	return err
 }
 
 type RaftServer struct {
@@ -44,6 +95,9 @@ type RaftServer struct {
 	state ServerState
 
 	electionResetTime time.Time
+
+	commitChan      chan EntryLog
+	commitReadyChan chan struct{}
 }
 
 type RequestVoteArgs struct {
@@ -73,21 +127,40 @@ type AppendEntriesReply struct {
 	Success bool
 }
 
-func NewRaftServer(id int) *RaftServer {
+func NewRaftServer(id int, peerAddrs []string) *RaftServer {
+	peers := make([]*PeerClient, 0, len(peerAddrs))
+	for _, addr := range peerAddrs {
+		peers = append(peers, &PeerClient{Addr: addr})
+	}
 	r := &RaftServer{
 		id:          id,
 		currentTerm: 0,
 		votedFor:    noVote,
-		log:         []EntryLog{{Term: 0, Index: 0}}, //TODO: dummy entry
-
-		nextIndex:  []int{},
-		matchIndex: []int{},
+		peers:       peers,
+		log:         []EntryLog{{Term: 0}}, //TODO: dummy entry
 
 		electionResetTime: time.Now(),
+
+		commitChan:      make(chan EntryLog),
+		commitReadyChan: make(chan struct{}, 1),
 	}
+	go r.applyCommited()
 	go r.startElectionTimer()
 
 	return r
+}
+
+func (s *RaftServer) Submit(cmd RaftCommand) (int, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != Leader {
+		return -1, -1, fmt.Errorf("not leader")
+	}
+	cmd.Index = len(s.log)
+	s.log = append(s.log, EntryLog{Term: s.currentTerm, Command: cmd})
+	s.advanceCommitIndex()
+
+	return cmd.Index, s.currentTerm, nil
 }
 
 func (s *RaftServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error {
@@ -151,7 +224,13 @@ func (s *RaftServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesR
 	if args.LeaderCommit > s.commitIndex {
 		// we can't take len(s.log) - 1 as follower log could be longer - it does not mean it is commited
 		lastNewIndex := args.PrevLogIndex + len(args.Entries)
-		s.commitIndex = min(args.LeaderCommit, lastNewIndex)
+		if newCommit := min(args.LeaderCommit, lastNewIndex); newCommit > s.commitIndex {
+			s.commitIndex = newCommit
+			select {
+			case s.commitReadyChan <- struct{}{}:
+			default:
+			}
+		}
 	}
 
 	reply.Success = true
@@ -161,7 +240,7 @@ func (s *RaftServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesR
 }
 
 func (s *RaftServer) startElectionTimer() {
-	randTimeout := rand.Int63n(150) + 150
+	randTimeout := rand.Intn(150) + 150
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -175,7 +254,7 @@ func (s *RaftServer) startElectionTimer() {
 
 		if time.Now().After(s.electionResetTime.Add(time.Duration(randTimeout) * time.Millisecond)) {
 			s.electionResetTime = time.Now()
-			randTimeout = rand.Int63n(150) + 150
+			randTimeout = rand.Intn(150) + 150
 			s.startElection()
 		}
 		s.mu.Unlock()
@@ -206,7 +285,7 @@ func (s *RaftServer) startElection() {
 				LastLogTerm:  lastLogTerm,
 			}
 			var reply RequestVoteReply
-			err := p.Client.Call("Raft.RequestVote", args, &reply)
+			err := p.Call("Raft.RequestVote", args, &reply)
 			if err != nil {
 				return
 			}
@@ -261,7 +340,7 @@ func (s *RaftServer) sendHeartbeats(term int) {
 			}
 			go func(idx int, p *PeerClient, args AppendEntriesArgs) {
 				var reply AppendEntriesReply
-				err := p.Client.Call("Raft.AppendEntries", args, &reply)
+				err := p.Call("Raft.AppendEntries", args, &reply)
 				if err != nil {
 					return
 				}
@@ -296,6 +375,7 @@ func (s *RaftServer) sendHeartbeats(term int) {
 
 func (s *RaftServer) advanceCommitIndex() {
 	majority := s.calcMajority()
+	stored := s.commitIndex
 	for i := s.commitIndex + 1; i < len(s.log); i++ {
 		if s.log[i].Term != s.currentTerm {
 			continue
@@ -308,6 +388,27 @@ func (s *RaftServer) advanceCommitIndex() {
 		}
 		if count >= majority {
 			s.commitIndex = i
+		}
+	}
+	if s.commitIndex > stored {
+		select {
+		case s.commitReadyChan <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *RaftServer) applyCommited() {
+	for range s.commitReadyChan {
+		s.mu.Lock()
+		var entries []EntryLog
+		if s.lastApplied < s.commitIndex {
+			entries = append([]EntryLog(nil), s.log[s.lastApplied+1:s.commitIndex+1]...)
+			s.lastApplied = s.commitIndex
+		}
+		s.mu.Unlock()
+		for _, entry := range entries {
+			s.commitChan <- entry
 		}
 	}
 }
